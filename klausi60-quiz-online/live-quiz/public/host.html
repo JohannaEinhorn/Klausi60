@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klausis 60er 🎂 – Moderation</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="host">
+<canvas id="confetti" aria-hidden="true"></canvas>
+<main id="stage" class="stage" aria-live="polite"></main>
+<nav class="controls" id="controls" aria-label="Steuerung">
+  <button type="button" class="primary" id="bNext">Start ▶</button>
+  <button type="button" id="bClose">Jetzt schließen</button>
+  <button type="button" id="bExport">CSV-Export</button>
+  <button type="button" id="bReset">Reset</button>
+  <button type="button" id="bHide" title="Leiste ausblenden (H)">Ausblenden (H)</button>
+  <span class="status" id="status"></span>
+</nav>
+<script src="/qr.js"></script>
+<script>
+(() => {
+  const SHAPES = ['▲', '◆', '●', '■', '★', '⬟', '✚', '⬢'];
+  const isScreen = location.pathname.startsWith('/screen');
+  const params = new URLSearchParams(location.search);
+  let key = params.get('key') || sessionStorage.getItem('lq_key') || '';
+  const stage = document.getElementById('stage');
+  let S = null, offset = 0, lastSig = '', online = false, es = null;
+  let mode = 'sse', pollTimer = null, watchdog = null, lastSeen = 0;
+
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmt = (n) => Number(n).toLocaleString('de-DE', { maximumFractionDigits: 1 });
+
+  if (isScreen) document.body.classList.add('nocontrols');
+  else document.body.classList.add('host-ctl');
+
+  async function start() {
+    if (!isScreen) {
+      if (!(await checkKey())) {
+        key = (prompt('Host-Key (steht in der Server-Konsole bzw. ist dein HOST_KEY):', '') || '').trim();
+        if (!(await checkKey())) { stage.innerHTML = '<h1 class="h-title">Falscher Host-Key – Seite neu laden.</h1>'; return; }
+      }
+      sessionStorage.setItem('lq_key', key);
+    }
+    connect();
+  }
+  async function checkKey() {
+    const r = await fetch('/api/check?key=' + encodeURIComponent(key)).catch(() => null);
+    return !!r && r.ok;
+  }
+  function handle(d) { lastSeen = Date.now(); S = d; offset = S.serverNow - Date.now(); online = true; render(); }
+  function connect() {
+    if (es) { es.close(); es = null; }
+    clearTimeout(watchdog); clearTimeout(pollTimer);
+    if (mode === 'poll') return poll();
+    let got = false;
+    const url = isScreen ? '/api/events?role=screen' : '/api/events?role=host&key=' + encodeURIComponent(key);
+    es = new EventSource(url);
+    es.onopen = () => { online = true; status(); };
+    es.onerror = () => { online = false; status(); };
+    es.onmessage = (ev) => { got = true; handle(JSON.parse(ev.data)); };
+    es.addEventListener('ping', () => { lastSeen = Date.now(); });
+    watchdog = setTimeout(() => { if (!got) { mode = 'poll'; connect(); } }, 4000);
+  }
+  async function poll() {
+    try {
+      const r = await fetch(isScreen ? '/api/state' : '/api/state?key=' + encodeURIComponent(key), { cache: 'no-store' });
+      handle(await r.json());
+    } catch (e) { online = false; status(); }
+    pollTimer = setTimeout(poll, 1000);
+  }
+  setInterval(() => { if (mode === 'sse' && es && lastSeen && Date.now() - lastSeen > 40000) connect(); }, 5000);
+  // Keep-alive: free cloud hosts (e.g. Render) sleep after 15 min without incoming requests.
+  setInterval(() => { fetch('/api/ping', { cache: 'no-store' }).catch(() => {}); }, 4 * 60 * 1000);
+
+  async function act(action, body) {
+    const r = await fetch(`/api/host/${action}?key=${encodeURIComponent(key)}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}),
+    });
+    if (!r.ok) { const j = await r.json().catch(() => ({})); alert(j.error || 'Fehler ' + r.status); }
+  }
+
+  function stepLabel(st) {
+    if (!st) return '';
+    if (st.type === 'quiz') return `Quizfrage ${st.quizNo} von ${st.quizTotal}`;
+    return st.type === 'sum' ? 'Zahl am Handy eingeben' : 'Am Handy abstimmen';
+  }
+
+  function lobbyView(s) {
+    const first = (s.joinUrls || [])[0] || location.origin;
+    const urls = (s.joinUrls || [first]).map((u) => `<div class="join-url">${esc(u.replace(/^https?:\/\//, ''))}</div>`).join('');
+    let qr = '';
+    try { qr = `<div class="qr">${QR.svg(first)}</div>`; } catch (e) { qr = ''; }
+    const chips = (s.names || []).map((n) =>
+      isScreen ? `<span class="chip">${esc(n.name)}</span>`
+               : `<button type="button" class="chip" data-kick="${esc(n.id)}" title="Klicken zum Entfernen">${esc(n.name)}</button>`).join('');
+    return `<div class="lobby-head"><div class="badge60 big">60</div><div>
+        <h1 class="h-title">${esc(s.title)}</h1>${s.subtitle ? `<p class="h-sub">${esc(s.subtitle)}</p>` : ''}</div></div>
+      <div class="join-box">${qr}<div><p class="h-sub">📱 QR-Code scannen oder eingeben:</p>${urls}</div></div>
+      <div class="counter">🎈 ${s.players} ${s.players === 1 ? 'Gast ist' : 'Gäste sind'} dabei</div>
+      <div class="chips">${chips}</div>`;
+  }
+
+  function optionTiles(st, results) {
+    return `<div class="h-opts">` + st.options.map((o, i) => {
+      let cls = '';
+      if (results && st.type === 'quiz') cls = i === results.correct ? 'correct' : 'dim';
+      const count = results ? `<span style="margin-left:auto">${results.rows[i].count}</span>` : '';
+      return `<div class="h-opt c${i} ${cls}"><span aria-hidden="true">${SHAPES[i]}</span><span>${esc(o)}</span>${count}</div>`;
+    }).join('') + '</div>';
+  }
+
+  function openView(s) {
+    const st = s.step;
+    const body = st.type === 'sum'
+      ? `<div class="sum-reveal"><div class="sum-label">✍️ Zahl eingeben${st.unit ? ' (' + esc(st.unit) + ')' : ''}</div></div>`
+      : optionTiles(st, null);
+    return `<div class="h-row"><p class="h-sub">${stepLabel(st)} · ${st.index + 1}/${st.total}</p><div class="h-timer" id="tm"></div></div>
+      <h1 class="h-question">${esc(st.question)}</h1>
+      ${body}
+      <div class="counter" id="cnt"></div>`;
+  }
+
+  function bars(rows, maxCount, opts) {
+    return `<div class="bars">` + rows.map((r) => {
+      const pct = maxCount ? (r.count / maxCount) * 100 : 0;
+      const share = opts.total ? Math.round((r.count / opts.total) * 100) : 0;
+      const dim = opts.correct != null && r.index !== opts.correct ? 'dim' : '';
+      const mark = opts.correct != null && r.index === opts.correct ? ' ✔' : '';
+      return `<div class="bar-row ${dim}"><span class="rank">${opts.ranked ? r.rankNo + '.' : SHAPES[r.index]}</span>
+        <span class="label">${esc(r.option)}${mark}</span>
+        <div class="bar-track"><div class="bar-fill c${r.index}" data-w="${pct}"></div></div>
+        <span class="num">${r.count} <small class="muted">(${share}%)</small></span></div>`;
+    }).join('') + '</div>';
+  }
+
+  function closedView(s) {
+    const st = s.step, r = s.results;
+    const head = `<p class="h-sub">${stepLabel(st)} · ${st.index + 1}/${st.total} · ${r.count} Antworten</p>
+      <h1 class="h-question">${esc(st.question)}</h1>`;
+    if (st.type === 'sum') {
+      return `${head}<div class="sum-reveal">
+        <div class="sum-number" id="sumNum" data-target="${r.sum}">0</div>
+        <div class="sum-label">${esc(st.revealText || st.unit)}</div>
+        <p class="h-sub">${r.count} Antworten · Durchschnitt ${fmt(r.avg)} · Min ${fmt(r.min)} · Max ${fmt(r.max)}</p></div>`;
+    }
+    const max = Math.max(0, ...r.rows.map((x) => x.count));
+    if (st.type === 'poll') {
+      let rankNo = 0, prev = null;
+      const ranked = r.ranking.map((x, k) => { if (x.count !== prev) { rankNo = k + 1; prev = x.count; } return { ...x, rankNo }; });
+      return head + bars(ranked, max, { ranked: true, total: r.count });
+    }
+    return head + bars(r.rows, max, { correct: r.correct, total: r.count });
+  }
+
+  function leaderboardView(s, final) {
+    const st = s.step;
+    const title = final ? '🏆 Endstand' : `📊 Zwischenstand · ${st.quizNo}/${st.quizTotal}`;
+    const rows = (s.leaderboard || []).map((r, k) =>
+      `<li class="${r.rank <= 3 && r.points > 0 ? 'top' + r.rank : ''}" style="animation-delay:${k * 70}ms">
+        <span class="r">${r.rank}.</span><span>${esc(r.name)}</span><span class="pts">${fmt(r.points)}</span></li>`).join('');
+    return `<h1 class="h-title lb-title">${title}</h1><ol class="lb">${rows || '<li>Noch keine Mitspieler</li>'}</ol>`;
+  }
+
+  function view(s) {
+    switch (s.phase) {
+      case 'lobby': return lobbyView(s);
+      case 'open': return openView(s);
+      case 'closed': return closedView(s);
+      case 'leaderboard': return leaderboardView(s, false);
+      case 'end': return s.hasQuiz ? leaderboardView(s, true) : `<h1 class="h-title">🎂 Alles Gute zum 60., Klausi!</h1>`;
+      default: return '';
+    }
+  }
+
+  function afterRender() {
+    requestAnimationFrame(() => stage.querySelectorAll('.bar-fill').forEach((b) => { b.style.width = b.dataset.w + '%'; }));
+    if (S.phase === 'end' || (S.phase === 'leaderboard' && S.isLast)) confetti(260);
+    const sn = document.getElementById('sumNum');
+    if (sn) {
+      setTimeout(() => confetti(180), 2600);
+      const target = Number(sn.dataset.target), t0 = performance.now(), dur = 2600;
+      const tick = (t) => {
+        const p = Math.min(1, (t - t0) / dur), eased = 1 - Math.pow(1 - p, 3);
+        sn.textContent = fmt(p < 1 ? Math.round(target * eased) : target);
+        if (p < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+    stage.querySelectorAll('[data-kick]').forEach((b) => b.addEventListener('click', () => {
+      if (confirm(`"${b.textContent}" entfernen?`)) act('kick', { id: b.dataset.kick });
+    }));
+  }
+
+  function render() {
+    if (!S) return;
+    const sig = S.phase === 'lobby'
+      ? 'lobby|' + (S.names || []).map((n) => n.name).join(',')
+      : [S.phase, S.step ? S.step.index : -1].join('|');
+    if (sig !== lastSig) { lastSig = sig; stage.innerHTML = view(S); afterRender(); }
+    live(); status();
+  }
+
+  function live() {
+    if (!S) return;
+    const cnt = document.getElementById('cnt');
+    if (cnt) cnt.textContent = `✅ ${S.answered} / ${S.players} haben geantwortet`;
+    const tm = document.getElementById('tm');
+    if (tm) {
+      if (S.phase === 'open' && S.endsAt) {
+        const left = Math.max(0, Math.ceil((S.endsAt - (Date.now() + offset)) / 1000));
+        tm.textContent = left; tm.classList.toggle('low', left <= 5);
+      } else tm.textContent = '';
+    }
+  }
+  setInterval(live, 200);
+
+  const cv = document.getElementById('confetti'), cx = cv.getContext('2d');
+  let parts = [], anim = null;
+  const COLORS = ['#ffcc33', '#ff5c8a', '#3ec7ff', '#7cf29c', '#b78cff', '#ffffff'];
+  function confetti(n) {
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    cv.width = innerWidth; cv.height = innerHeight;
+    for (let i = 0; i < n; i++) parts.push({
+      x: Math.random() * cv.width, y: -20 - Math.random() * cv.height * 0.5,
+      vx: (Math.random() - 0.5) * 3, vy: 2 + Math.random() * 4, r: 5 + Math.random() * 7,
+      rot: Math.random() * 6, vr: (Math.random() - 0.5) * 0.3, c: COLORS[i % COLORS.length],
+    });
+    if (!anim) anim = requestAnimationFrame(step);
+  }
+  function step() {
+    cx.clearRect(0, 0, cv.width, cv.height);
+    parts = parts.filter((p) => p.y < cv.height + 30);
+    for (const p of parts) {
+      p.x += p.vx; p.y += p.vy; p.rot += p.vr;
+      cx.save(); cx.translate(p.x, p.y); cx.rotate(p.rot); cx.fillStyle = p.c;
+      cx.fillRect(-p.r / 2, -p.r / 4, p.r, p.r / 2); cx.restore();
+    }
+    anim = parts.length ? requestAnimationFrame(step) : null;
+  }
+
+  const bNext = document.getElementById('bNext'), bClose = document.getElementById('bClose');
+  function nextLabel(s) {
+    if (s.phase === 'lobby') return 'Start ▶';
+    if (s.phase === 'open') return 'Schließen & auflösen ▶';
+    if (s.phase === 'closed' && s.step.type === 'quiz') return 'Zwischenstand ▶';
+    if (s.phase === 'end') return 'Fertig';
+    return s.isLast ? 'Abschluss ▶' : 'Nächste Frage ▶';
+  }
+  function status() {
+    if (isScreen || !S) return;
+    bNext.textContent = nextLabel(S);
+    bNext.disabled = S.phase === 'end';
+    bClose.disabled = S.phase !== 'open';
+    const step = S.step ? `Schritt ${S.step.index + 1}/${S.step.total}` : S.phase;
+    const warn = S.missingCorrect ? ` · ⚠ ${S.missingCorrect} Quizfragen ohne richtige Antwort` : '';
+    document.getElementById('status').textContent =
+      `${online ? '🟢' : '🔴 verbinde neu…'}  ${S.players} Gäste · ${step}${warn} · Link: ${(S.joinUrls || [])[0] || ''}`;
+  }
+  bNext.addEventListener('click', () => act('next'));
+  bClose.addEventListener('click', () => act('close'));
+  document.getElementById('bExport').addEventListener('click', () => { window.location = '/api/export?key=' + encodeURIComponent(key); });
+  document.getElementById('bReset').addEventListener('click', () => {
+    if (!confirm('Spiel zurücksetzen? Punkte und Antworten werden gelöscht und questions.json neu geladen.')) return;
+    act('reset', { removePlayers: confirm('Auch alle Gäste entfernen (sie müssen neu beitreten)?') });
+  });
+  const toggleHide = () => document.body.classList.toggle('nocontrols');
+  document.getElementById('bHide').addEventListener('click', toggleHide);
+  document.addEventListener('keydown', (e) => {
+    if (isScreen || e.target.tagName === 'INPUT') return;
+    if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); if (!bNext.disabled) act('next'); }
+    if (e.key === 'h' || e.key === 'H') toggleHide();
+    if (e.key === 'f' || e.key === 'F') { if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {}); else document.exitFullscreen(); }
+  });
+
+  start();
+})();
+</script>
+</body>
+</html>
